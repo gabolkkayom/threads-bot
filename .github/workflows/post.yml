@@ -1,0 +1,33 @@
+name: 스레드 자동 게시
+
+on:
+  schedule:
+    - cron: '47 10 * * *'   # 매일 저녁 7시 47분 (한국시간)
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: '연습 모드 (true = 글만 보여주고 안 올림)'
+        default: 'true'
+        type: choice
+        options: ['true', 'false']
+
+permissions:
+  contents: write
+
+concurrency: threads-post
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pillow
+      - run: python post.py
+        env:
+          THREADS_TOKEN: ${{ secrets.THREADS_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          BLOG_ID: jenayomi
+          DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
