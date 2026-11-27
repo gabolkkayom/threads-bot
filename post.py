@@ -27,7 +27,9 @@ from PIL import Image
 BLOG_ID = os.environ.get("BLOG_ID", "jenayomi")
 THREADS_TOKEN = os.environ.get("THREADS_TOKEN", "")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
-MODEL = os.environ.get("MODEL") or "gemini-flash-latest"  # 구글 무료 AI
+# 구글 무료 AI (앞에서부터 차례로 시도)
+MODELS = [m for m in [os.environ.get("MODEL"), "gemini-flash-latest", "gemini-flash-lite-latest",
+                      "gemini-2.5-flash", "gemini-2.5-flash-lite"] if m]
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 BRANCH = os.environ.get("GITHUB_REF_NAME", "main")
 DRY_RUN = os.environ.get("DRY_RUN", "false").lower() == "true"
@@ -188,19 +190,42 @@ PROMPT = """너는 스레드(Threads)에 글 올리는 20~30대 여행 좋아하
 """
 
 
-def write_threads_text(title, body):
-    payload = {
-        "contents": [{"parts": [{"text": PROMPT.format(title=title, body=body)}]}],
-        "generationConfig": {"temperature": 0.9, "maxOutputTokens": 4096},
-    }
+def ask_gemini(model, payload):
     raw = http(
-        f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent",
+        f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
         data=json.dumps(payload).encode(),
         headers={"x-goog-api-key": GEMINI_KEY, "content-type": "application/json"},
         method="POST",
         timeout=120,
     )
-    parts = json.loads(raw)["candidates"][0]["content"]["parts"]
+    return json.loads(raw)["candidates"][0]["content"]["parts"]
+
+
+def write_threads_text(title, body):
+    payload = {
+        "contents": [{"parts": [{"text": PROMPT.format(title=title, body=body)}]}],
+        "generationConfig": {"temperature": 0.9, "maxOutputTokens": 4096},
+    }
+    # AI가 바쁘면 잠깐 쉬었다 다시, 그래도 안 되면 다른 무료 모델로
+    parts, last_err = None, None
+    for model in dict.fromkeys(MODELS):
+        for attempt in range(3):
+            try:
+                parts = ask_gemini(model, payload)
+                print(f"  AI 모델: {model}")
+                break
+            except Exception as e:
+                last_err = e
+                code = re.search(r"HTTP (\d+)", str(e))
+                code = code.group(1) if code else ""
+                print(f"  AI 실패 ({model}, {code or e}) → 다시 시도")
+                if code in ("404", "400", "403"):
+                    break  # 이 모델은 못 씀 → 다음 모델
+                time.sleep(20 * (attempt + 1))
+        if parts:
+            break
+    if not parts:
+        raise RuntimeError(f"AI 글쓰기 실패: {last_err}")
     text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip().strip('"')
     if len(text) > 480:  # 스레드 글자 제한 500자
         cut = text[:480]
