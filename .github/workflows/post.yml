@@ -24,7 +24,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - run: pip install pillow
+      - run: pip install pillow imageio-ffmpeg
       - run: python post.py
         env:
           THREADS_TOKEN: ${{ secrets.THREADS_TOKEN }}
