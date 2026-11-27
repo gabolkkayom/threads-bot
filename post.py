@@ -1,15 +1,15 @@
-
 """
 네이버 블로그 → 스레드 자동 게시 봇
 - 블로그 RSS에서 아직 안 올린 글을 하나 고른다 (최신 글 우선)
 - 글 본문과 사진을 가져와서, AI가 반말 스레드 글로 바꾼다
-- 사진(최대 5장)과 함께 스레드에 올리고, 블로그 링크는 댓글로 단다
+- 사진·움직이는 GIF(영상으로 변환, 최대 5개)와 함께 스레드에 올리고, 블로그 링크는 댓글로 단다
 """
 import io
 import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -143,25 +143,67 @@ def fetch_post(log_no):
     return text[:4000], urls
 
 
-def download_images(urls, log_no):
-    """사진을 받아서 JPG로 바꿔 images/ 폴더에 저장 (GIF는 첫 장면만)"""
+def ffmpeg_exe():
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    import imageio_ffmpeg
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def gif_to_mp4(raw, path):
+    """움직이는 GIF를 무음 MP4 영상으로 (너무 짧으면 3초 넘게 반복)"""
+    img = Image.open(io.BytesIO(raw))
+    frames = getattr(img, "n_frames", 1)
+    total_ms = 0
+    for i in range(frames):
+        img.seek(i)
+        total_ms += img.info.get("duration", 100) or 100
+    loops = max(0, -(-3000 // max(total_ms, 1)) - 1)  # 3초 이상이 되도록 반복 횟수
+    src = path.with_suffix(".gif")
+    src.write_bytes(raw)
+    vf = (f"loop=loop={loops}:size={frames}:start=0,"
+          "scale='min(1080,iw)':-2,scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p")
+    subprocess.run([ffmpeg_exe(), "-y", "-loglevel", "error", "-i", str(src), "-vf", vf,
+                    "-r", "30", "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                    "-movflags", "+faststart", "-an", str(path)], check=True)
+    src.unlink()
+
+
+def download_media(urls, log_no):
+    """사진은 JPG로, 움직이는 GIF는 무음 MP4 영상으로 바꿔 images/ 폴더에 저장"""
     IMG_DIR.mkdir(exist_ok=True)
-    saved = []
+    saved = []  # (경로, "IMAGE" 또는 "VIDEO")
     for u in urls:
         if len(saved) >= MAX_IMAGES:
             break
         try:
-            raw = http(u + "?type=w966", headers={"Referer": "https://m.blog.naver.com/"})
+            ref = {"Referer": "https://m.blog.naver.com/"}
+            raw = http(u + "?type=w966", headers=ref)
             img = Image.open(io.BytesIO(raw))
-            img.seek(0)
-            img = img.convert("RGB")
             if min(img.size) < 300:  # 아이콘·작은 그림은 건너뜀
                 continue
-            if img.width > 1440:
-                img = img.resize((1440, int(img.height * 1440 / img.width)))
-            path = IMG_DIR / f"{log_no}_{len(saved) + 1}.jpg"
-            img.save(path, "JPEG", quality=88)
-            saved.append(path)
+            animated = getattr(img, "n_frames", 1) > 1
+            if not animated and u.lower().endswith(".gif"):
+                try:  # 줄인 GIF가 멈춰 있으면 원본으로 다시
+                    raw2 = http(u, headers=ref)
+                    if getattr(Image.open(io.BytesIO(raw2)), "n_frames", 1) > 1:
+                        raw, animated = raw2, True
+                except Exception:
+                    pass
+            n = len(saved) + 1
+            if animated:
+                path = IMG_DIR / f"{log_no}_{n}.mp4"
+                gif_to_mp4(raw, path)
+                saved.append((path, "VIDEO"))
+            else:
+                img.seek(0)
+                img = img.convert("RGB")
+                if img.width > 1440:
+                    img = img.resize((1440, int(img.height * 1440 / img.width)))
+                path = IMG_DIR / f"{log_no}_{n}.jpg"
+                img.save(path, "JPEG", quality=88)
+                saved.append((path, "IMAGE"))
         except Exception as e:
             print(f"  사진 건너뜀: {u[:60]}... ({e})")
     return saved
@@ -172,13 +214,15 @@ PROMPT = """너는 스레드(Threads)에 글 올리는 20~30대 여행 좋아하
 아래 네이버 블로그 글을 보고, 스레드에 올릴 짧은 글을 써줘.
 
 [규칙]
-- 친구한테 말하듯 반말. 카톡 보내는 느낌으로 자연스럽게.
-- 첫 줄은 스크롤 멈추게 하는 한 마디 (질문, 놀람, 공감 등).
-- 3~6줄, 전체 350자 이내. 줄바꿈 적당히.
+- 친구한테 말하듯 반말. 카톡 보내는 느낌으로 툭툭.
+- 첫 줄은 스크롤 멈추게 하는 한 마디 (공감 가는 질문, 놀람, 혼잣말 등).
+- 전체 2~4줄, 200자 이내. 정보는 제일 흥미로운 것 1~2개만 (나머지는 블로그에 있으니까).
+- 마지막 줄은 댓글 달고 싶어지는 가벼운 질문으로 끝내 (예: "너넨 어디 가봤어?", "이거 나만 몰랐어?").
+- 문장 끝에 마침표 찍지 마. "~있대", "~줄어듦", "~딱이야" 처럼 자연스럽게.
 - 이모지는 0~2개만.
 - 광고·홍보 말투 절대 금지 ("지금 예약하세요", "마감 임박", "여기 어때?" 같은 거 X).
 - 블로그 글에 직접 다녀왔다는 내용이 확실히 없으면, 가본 척하지 말고 "이런 데 있대", "찾아봤는데" 같은 느낌으로.
-- 가격·날짜 같은 숫자는 블로그에 있는 것만, 확실한 것만.
+- 가격·날짜 같은 숫자는 블로그에 있는 것만, 확실한 것만. 애매하면 숫자 빼.
 - 링크, 해시태그, "블로그 참고" 같은 말은 넣지 마 (링크는 댓글로 따로 달 거야).
 - 글만 출력해. 설명이나 따옴표 붙이지 마.
 
@@ -243,7 +287,7 @@ def th(path, params=None, method="POST"):
 
 
 def wait_ready(container_id):
-    for _ in range(30):
+    for _ in range(60):  # 영상은 처리 시간이 좀 걸림
         r = th(container_id, {"fields": "status,error_message"}, method="GET")
         if r.get("status") == "FINISHED":
             return
@@ -268,15 +312,22 @@ def wait_public(url):
     raise RuntimeError(f"사진 주소가 안 열려요 (저장소가 공개(Public)인지 확인): {url}")
 
 
-def post_to_threads(text, image_urls, link):
-    if not image_urls:
+def media_params(url, kind):
+    if kind == "VIDEO":
+        return {"media_type": "VIDEO", "video_url": url}
+    return {"media_type": "IMAGE", "image_url": url}
+
+
+def post_to_threads(text, media, link):
+    """media: [(공개 주소, "IMAGE"/"VIDEO"), ...]"""
+    if not media:
         cid = th("me/threads", {"media_type": "TEXT", "text": text})["id"]
-    elif len(image_urls) == 1:
-        cid = th("me/threads", {"media_type": "IMAGE", "image_url": image_urls[0], "text": text})["id"]
+    elif len(media) == 1:
+        cid = th("me/threads", {**media_params(*media[0]), "text": text})["id"]
     else:
         children = []
-        for u in image_urls:
-            c = th("me/threads", {"media_type": "IMAGE", "image_url": u, "is_carousel_item": "true"})["id"]
+        for url, kind in media:
+            c = th("me/threads", {**media_params(url, kind), "is_carousel_item": "true"})["id"]
             wait_ready(c)
             children.append(c)
         cid = th("me/threads", {"media_type": "CAROUSEL", "children": ",".join(children), "text": text})["id"]
@@ -306,21 +357,22 @@ def main():
     text = write_threads_text(item["title"], body)
     print("─── 스레드 글 ───\n" + text + "\n────────────────")
 
-    images = download_images(img_urls, item["log_no"])
-    print(f"  올릴 사진 {len(images)}장")
+    media = download_media(img_urls, item["log_no"])
+    n_video = sum(1 for _, k in media if k == "VIDEO")
+    print(f"  올릴 사진 {len(media) - n_video}장, 움직이는 영상(GIF) {n_video}개")
 
     if DRY_RUN:
         print("🧪 연습 모드라서 실제로는 안 올렸어요.")
         return
 
-    public_urls = []
-    if images:
-        git_push([str(p) for p in images], f"사진 추가: {item['log_no']}")
-        public_urls = [f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{p.as_posix()}" for p in images]
-        for u in public_urls:
+    public = []
+    if media:
+        git_push([str(p) for p, _ in media], f"사진 추가: {item['log_no']}")
+        public = [(f"https://raw.githubusercontent.com/{REPO}/{BRANCH}/{p.as_posix()}", k) for p, k in media]
+        for u, _ in public:
             wait_public(u)
 
-    post_id = post_to_threads(text, public_urls, item["link"])
+    post_id = post_to_threads(text, public, item["link"])
 
     state["posted"][item["log_no"]] = {
         "title": item["title"],
